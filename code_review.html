@@ -1,0 +1,136 @@
+<style>
+* { box-sizing: border-box; }
+.file-head { font-size: 13px; font-weight: 500; color: var(--color-text-primary); padding: 8px 12px; border-radius: var(--border-radius-md); margin: 16px 0 10px; }
+.issue { border: 0.5px solid var(--color-border-tertiary); border-radius: var(--border-radius-lg); padding: 12px 14px; margin-bottom: 10px; background: var(--color-background-primary); }
+.issue-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.issue-title { font-size: 13px; font-weight: 500; color: var(--color-text-primary); flex: 1; }
+.sev { font-size: 11px; font-weight: 500; padding: 2px 8px; border-radius: 99px; white-space: nowrap; }
+.bug { background: #FCEBEB; color: #791F1F; }
+.perf { background: #FAEEDA; color: #633806; }
+.miss { background: #EEEDFE; color: #3C3489; }
+.body { font-size: 12px; color: var(--color-text-secondary); line-height: 1.6; margin-bottom: 8px; }
+.code { background: var(--color-background-secondary); border-radius: var(--border-radius-md); padding: 9px 12px; font-family: var(--font-mono); font-size: 11px; color: var(--color-text-primary); line-height: 1.7; white-space: pre; overflow-x: auto; }
+.fix-label { font-size: 11px; font-weight: 500; color: var(--color-text-success); margin: 6px 0 3px; }
+hr { border: none; border-top: 0.5px solid var(--color-border-tertiary); margin: 14px 0; }
+</style>
+
+<div class="file-head" style="background:#FCEBEB;color:#791F1F;">identity_block_builder.py — 2 bugs that silently break output</div>
+
+<div class="issue">
+  <div class="issue-head"><div class="issue-title">BUG 1 — Bias section is completely broken</div><span class="sev bug">Silent bug</span></div>
+  <div class="body">Your <code>format_bias_section</code> checks if values equal "1" or "0". But Survey 4 bias columns contain strings like "30", "success", "yes", "no_conjunction", "gain", "low", "jacket", "Germany", "C", "WTP_certainty". No column contains literal "1" or "0". This means <b>every person gets "No bias flags found"</b> — the most important CSV extract is silently doing nothing.</div>
+  <div class="code"># CURRENT (broken)
+fell_for = [k for k, v in bias_row.items() if v == "1"]   # never matches
+resisted = [k for k, v in bias_row.items() if v == "0"]   # never matches</div>
+  <div class="fix-label">FIX — map actual values to human-readable labels</div>
+  <div class="code">BIAS_LABEL_MAP = {
+    "base_rate":     {"30": "ignores base rates",    "other": "uses base rates correctly"},
+    "outcome_bias":  {"success": "outcome-biased (judges by result)", "failure": "process-focused"},
+    "sunk_cost":     {"yes": "sunk cost susceptible", "no": "sunk cost resistant"},
+    "disease":       {"gain": "gain-frame preference", "loss": "loss-frame preference"},
+    "linda":         {"conjunction": "conjunction fallacy", "no_conjunction": "logically consistent"},
+    "african":       {"low": "anchors low",           "high": "anchors high"},
+    "absolute":      {"calculator": "uses absolute savings", "jacket": "uses relative savings"},
+    "Myside":        {"Germany": "myside bias present", "US": "applies rules consistently"},
+    "Thaler":        {"WTP_certainty": "WTP=WTA (rational)", "WTA_certainty": "WTA > WTP (loss averse)"},
+    "Allais":        {"1": "risk-seeking in Allais",  "2": "expected-utility consistent"},
+    "sunk_cost":     {"yes": "sunk cost susceptible", "no": "ignores sunk costs"},
+}
+
+def format_bias_section(bias_row):
+    lines = []
+    for col, val in bias_row.items():
+        mapping = BIAS_LABEL_MAP.get(col, {})
+        label = mapping.get(val) or mapping.get("other") or f"{col}={val}"
+        lines.append(f"  {col}: {label}")
+    return "\n".join(lines) if lines else "  Bias data not available."</div>
+</div>
+
+<div class="issue">
+  <div class="issue-head"><div class="issue-title">BUG 2 — Self-concept section reads from wrong source</div><span class="sev bug">Wrong data</span></div>
+  <div class="body">QID268/269/270 are free-text essay answers ("I aspire to be..."), not thought strings. You're looking them up in <code>thoughts_by_qid</code> which is populated from <code>verbatim_thoughts</code>. These QIDs will always return empty. They need to come from the choices/text answers in the JSON.</div>
+  <div class="code"># CURRENT (returns nothing)
+for qid, label in SELF_CONCEPT_QIDS.items():
+    thoughts = thoughts_by_qid.get(qid, [])  # always empty for these QIDs</div>
+  <div class="fix-label">FIX — pull from choices_by_qid instead</div>
+  <div class="code">for qid, label in SELF_CONCEPT_QIDS.items():
+    c = choices_by_qid.get(qid)
+    if c:
+        text = c.get("selected_text") or c.get("text", "")
+        if text:
+            block += f"\n  {label.replace('_',' ').title()}: {text[:300]}"</div>
+</div>
+
+<div class="issue">
+  <div class="issue-head"><div class="issue-title">PERFORMANCE — Full text file dumped verbatim into block</div><span class="sev perf">~2000 wasted tokens</span></div>
+  <div class="body">Line: <code>{text_content.strip()}</code> — this pastes the entire personas_text file raw. That's ~2000 tokens of repeated prose before you even get to your structured sections. The LLM pays attention budget on redundant text and may not weight your behavioral sections properly.</div>
+  <div class="fix-label">FIX — replace with a compressed header (see inference review below)</div>
+</div>
+
+<hr/>
+<div class="file-head" style="background:#FAEEDA;color:#633806;">inference_pipeline.py — 3 performance issues, no bugs per se</div>
+
+<div class="issue">
+  <div class="issue-head"><div class="issue-title">MODEL — llama-3.1-8b-instant is too small for this task</div><span class="sev perf">Score impact: high</span></div>
+  <div class="body">8B parameter model with a complex 2000-token identity block will consistently lose early context and hedge toward middle answers. For a hackathon where correlation is scored, you need a larger model. On Groq, <b>llama-3.3-70b-versatile</b> or <b>llama-3.1-70b-versatile</b> is available and still fast enough for 233×N calls.</div>
+  <div class="code">MODEL = "llama-3.3-70b-versatile"   # swap this one line</div>
+</div>
+
+<div class="issue">
+  <div class="issue-head"><div class="issue-title">MISSING — No chain-of-thought before answer extraction</div><span class="sev miss">Biggest accuracy gain</span></div>
+  <div class="body">You ask the model to output a number directly. It hedges. The fix is a two-call approach: first call reasons freely about the person, second call extracts the number. Or do it in one call with a structured output format.</div>
+  <div class="fix-label">FIX — chain-of-thought in one call</div>
+  <div class="code">user_prompt = f"""New survey question:
+QUESTION: {question}{options_str}
+
+First, reason briefly (2 sentences) about how THIS specific person would answer,
+given their scores above. Then output your answer on the last line as:
+ANSWER: [number only]"""
+
+# Then in parse_answer, prioritize the ANSWER: tag
+def parse_answer(raw, question_type):
+    # Check for explicit tag first
+    m = re.search(r'ANSWER:\s*(-?\d+\.?\d*)', raw)
+    if m:
+        val = float(m.group(1))
+        smin = question_type.get("scale_min")
+        smax = question_type.get("scale_max")
+        if smin is not None and smax is not None:
+            val = max(smin, min(smax, val))
+        return val
+    # Fall through to existing logic...
+    numbers = re.findall(r"-?\d+\.?\d*", raw)
+    ...</div>
+</div>
+
+<div class="issue">
+  <div class="issue-head"><div class="issue-title">MISSING — System prompt rules are generic, not person-specific</div><span class="sev miss">Correlation killer</span></div>
+  <div class="body">Your rules say "high agreeableness = more cooperative" for every person. But what you need is the specific score baked in per-person so the model can't ignore it. The calibration sentence should be generated dynamically from the identity block data, not be a static rule list.</div>
+  <div class="fix-label">FIX — add a RESPONSE CALIBRATION section to each identity block</div>
+  <div class="code"># In identity_block_builder.py — add this to build_identity_block()
+def build_calibration_sentence(person_json: dict) -> str:
+    scores = person_json.get("big_five", {})
+    agree  = scores.get("agreeableness_pct", 50)
+    neuro  = scores.get("neuroticism_pct",   50)
+    open_  = scores.get("openness_pct",      50)
+
+    lines = ["━━━ RESPONSE CALIBRATION ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"]
+    lines.append("When answering scale questions, DO NOT default to neutral.")
+
+    if agree > 70:
+        lines.append(f"  Agreeableness={agree}th pct → answer 5-7 on trust/cooperation questions")
+    elif agree < 35:
+        lines.append(f"  Agreeableness={agree}th pct → answer 1-3 on trust/cooperation questions")
+
+    if neuro > 70:
+        lines.append(f"  Neuroticism={neuro}th pct → answer toward anxious/negative end of scales")
+    elif neuro < 30:
+        lines.append(f"  Neuroticism={neuro}th pct → answer toward calm/positive end of scales")
+
+    if open_ > 70:
+        lines.append(f"  Openness={open_}th pct → answer toward experimental/unconventional end")
+    elif open_ < 35:
+        lines.append(f"  Openness={open_}th pct → answer toward traditional/conventional end")
+
+    return "\n".join(lines)</div>
+</div>

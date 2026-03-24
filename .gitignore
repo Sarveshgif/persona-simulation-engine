@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Environment/Keys
+.env
+.venv
+env/
+venv/
+bin/
+
+# Data/Results
+final_validation_output.json
+sample_test_COMPLETED.json
